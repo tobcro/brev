@@ -100,6 +100,9 @@ class BrevWindow(Adw.ApplicationWindow):
         self._load_accounts()
         self._sync_timer = self._refresh_timer = 0
         self._schedule_refresh()
+        self.connect("close-request", self._on_close_request)
+        self.connect("notify::is-active", self._on_active_changed)
+        self.connect("notify::visible", self._on_visible_changed)
         application.settings.connect("notify::refresh-interval", lambda *_a: self._schedule_refresh())
 
     # ================================================================ UI
@@ -558,6 +561,8 @@ class BrevWindow(Adw.ApplicationWindow):
                 self._checking_new_mail = False
                 if tally["new"]:
                     self.get_application().notifier.new_mail(tally["new"])
+                    if not self.is_active():
+                        self.get_application().tray.set_new_mail(True)
 
         def checked(service, result):
             count, top = result
@@ -571,6 +576,23 @@ class BrevWindow(Adw.ApplicationWindow):
             ok, bad = self._track(lambda result, s=service: checked(s, result), lambda _e: finished_one(),
                                   quiet=True)
             service.call("new_arrivals", inbox.name, since, done=ok, error=bad, background=True)
+
+    # ============================================================= tray
+
+    def _on_close_request(self, _window):
+        """With an icon in the top bar, closing only hides the window; Brev keeps checking for mail."""
+        if self.get_application().tray.visible:
+            self.set_visible(False)
+            return True
+        return False
+
+    def _on_active_changed(self, *_args):
+        if self.is_active():
+            self.get_application().tray.set_new_mail(False)  # seen
+
+    def _on_visible_changed(self, *_args):
+        if self.get_visible() and self._is_online():
+            self._sync_folder(quiet=True)  # the list was not kept current while hidden
 
     def _folder_header(self, row, before):
         if before is not None and before.service is row.service:

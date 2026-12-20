@@ -17,7 +17,11 @@ from .cache import Cache, default_path  # noqa: E402
 from .contacts import ContactBook  # noqa: E402
 from .notify import MailNotifier, default_icon_path  # noqa: E402
 from .settings import Settings  # noqa: E402
+from .tray import Tray  # noqa: E402
 from .window import BrevWindow  # noqa: E402
+
+# Started in the background with no tray to show it in: after this long, show the window minimized.
+TRAY_WAIT_SECONDS = 15
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -49,12 +53,13 @@ SHORTCUTS = [
 
 
 class BrevApplication(Adw.Application):
-    def __init__(self, demo=False):
+    def __init__(self, demo=False, background=False):
         flags = Gio.ApplicationFlags.DEFAULT_FLAGS
         if demo:
             flags |= Gio.ApplicationFlags.NON_UNIQUE
         super().__init__(application_id=APP_ID, flags=flags)
         self.demo = demo
+        self._background = background
         self._cache = None
         self._contacts = None
         GLib.set_application_name("Brev")
@@ -89,9 +94,65 @@ class BrevApplication(Adw.Application):
                 if action:
                     self.set_accels_for_action(action, accels)
 
+        self.tray = Tray(self._on_tray_clicked, [
+            (_("Open Brev"), self.show_window),
+            (_("Check for New Mail"), lambda: self._with_window(lambda w: w.refresh(user=True))),
+            (_("New Message"), lambda: self._with_window(lambda w: w.activate_action("win.compose"), show=True)),
+            None,
+            (_("Quit"), self.quit),
+        ])
+        self.settings.connect("notify::tray-icon", lambda *_a: self._update_tray())
+        self._update_tray()
+
+    @property
+    def main_window(self):
+        """The mail window, shown or hidden in the tray."""
+        return next((w for w in self.get_windows() if isinstance(w, BrevWindow)), None)
+
     def do_activate(self):
-        window = self.props.active_window or BrevWindow(self)
+        window = self.main_window or BrevWindow(self)
+        if self._background:
+            # Started at login: stay out of sight, in the tray if there is one.
+            self._background = False
+            if not self.settings.tray_icon:
+                window.present()
+                window.minimize()
+            elif not self.tray.visible:
+                GLib.timeout_add_seconds(TRAY_WAIT_SECONDS, self._tray_wait_over)
+            return
         window.present()
+
+    def _tray_wait_over(self):
+        window = self.main_window
+        if window is not None and not window.get_visible() and not self.tray.visible:
+            window.present()  # no tray showed up: never leave Brev running where nobody can see it
+            window.minimize()
+        return GLib.SOURCE_REMOVE
+
+    # --- tray -------------------------------------------------------------
+
+    def _update_tray(self):
+        if self.settings.tray_icon and not self.demo:
+            self.tray.start()
+        else:
+            self.tray.stop()
+
+    def show_window(self):
+        window = self.main_window or BrevWindow(self)
+        window.present()
+
+    def _with_window(self, fn, show=False):
+        window = self.main_window or BrevWindow(self)
+        if show:
+            window.present()
+        fn(window)
+
+    def _on_tray_clicked(self):
+        window = self.main_window
+        if window is not None and window.get_visible() and window.is_active():
+            window.set_visible(False)
+        else:
+            self.show_window()
 
     @property
     def cache(self):
@@ -109,6 +170,7 @@ class BrevApplication(Adw.Application):
 
     def do_shutdown(self):
         """Purge the cache down to the last few days of mail (the "Keep Mail for Offline Use" setting)."""
+        self.tray.stop()
         if self._cache is not None:
             accounts = None
             for window in self.get_windows():
@@ -143,7 +205,7 @@ class BrevApplication(Adw.Application):
 
     def _show_preferences(self):
         from .preferences import PreferencesDialog
-        PreferencesDialog(self.settings).present(self.props.active_window)
+        PreferencesDialog(self.settings, self.tray).present(self.props.active_window)
 
     def _show_shortcuts(self):
         dialog = Adw.ShortcutsDialog()

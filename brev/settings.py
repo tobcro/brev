@@ -24,8 +24,10 @@ class Settings(GObject.Object):
     signature_reply = GObject.Property(type=str, default="")
     cache_days = GObject.Property(type=int, default=7, minimum=1, maximum=365)  # mail kept for offline use
     refresh_interval = GObject.Property(type=int, default=15, minimum=0)  # seconds; 0 = no automatic checks
+    tray_icon = GObject.Property(type=bool, default=False)  # icon in the top bar; closing the window hides it
 
-    _KEYS = ("always_show_images", "compose_format", "signature_new", "signature_reply")
+    _KEYS = ("compose_format", "signature_new", "signature_reply")
+    _BOOL_KEYS = ("always_show_images", "tray_icon")
     _INT_KEYS = {"cache_days": (1, 365), "refresh_interval": (0, 24 * 3600)}
 
     def __init__(self, path: str):
@@ -52,15 +54,17 @@ class Settings(GObject.Object):
                 self.set_property(key, max(low, min(high, keyfile.get_integer(_GROUP, key))))
             except GLib.Error:
                 pass  # missing or not a number: keep the default
+        for key in self._BOOL_KEYS:
+            try:
+                self.set_property(key, keyfile.get_boolean(_GROUP, key))
+            except GLib.Error:
+                pass  # missing key: keep the default
         for key in self._KEYS:
             try:
-                if key == "always_show_images":
-                    self.always_show_images = keyfile.get_boolean(_GROUP, key)
-                else:
-                    value = keyfile.get_string(_GROUP, key)
-                    if key == "compose_format" and value not in ("plain", "html"):
-                        continue
-                    self.set_property(key, value)
+                value = keyfile.get_string(_GROUP, key)
+                if key == "compose_format" and value not in ("plain", "html"):
+                    continue
+                self.set_property(key, value)
             except GLib.Error:
                 pass  # missing key: keep the default
 
@@ -70,8 +74,9 @@ class Settings(GObject.Object):
 
     def save(self):
         keyfile = GLib.KeyFile()
-        keyfile.set_boolean(_GROUP, "always_show_images", self.always_show_images)
-        for key in ("compose_format", "signature_new", "signature_reply"):
+        for key in self._BOOL_KEYS:
+            keyfile.set_boolean(_GROUP, key, self.get_property(key))
+        for key in self._KEYS:
             keyfile.set_string(_GROUP, key, self.get_property(key))
         for key in self._INT_KEYS:
             keyfile.set_integer(_GROUP, key, self.get_property(key))

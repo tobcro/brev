@@ -8,8 +8,9 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GObject, Gtk  # noqa: E402
+from gi.repository import Adw, GLib, GObject, Gtk  # noqa: E402
 
+from . import autostart  # noqa: E402
 from .html_view import AVAILABLE as HTML_AVAILABLE  # noqa: E402
 
 _FORMATS = ("plain", "html")
@@ -42,7 +43,7 @@ def _signature_editor(settings, key):
 
 
 class PreferencesDialog(Adw.PreferencesDialog):
-    def __init__(self, settings):
+    def __init__(self, settings, tray=None):
         super().__init__(title=_("Preferences"), search_enabled=False)
         page = Adw.PreferencesPage(title=_("General"), icon_name="preferences-system-symbolic")
         self.add(page)
@@ -82,6 +83,30 @@ class PreferencesDialog(Adw.PreferencesDialog):
         mail.add(self.cache_row)
         page.add(mail)
 
+        # --- Running in the background
+        background = Adw.PreferencesGroup(title=_("In the Background"))
+        self.tray_row = Adw.SwitchRow(title=_("Icon in the Top Bar"))
+        settings.bind_property("tray-icon", self.tray_row, "active",
+                               GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
+        background.add(self.tray_row)
+        self.autostart_row = Adw.SwitchRow(
+            title=_("Start at Login"),
+            subtitle=_("Brev starts hidden and lets you know when new mail arrives."),
+            active=autostart.is_enabled())
+        self.autostart_row.connect("notify::active", self._on_autostart_changed)
+        background.add(self.autostart_row)
+        page.add(background)
+        # Say whether the icon actually has somewhere to show, and keep saying it.
+        self._tray = tray
+        if tray is not None:
+            listener = lambda _visible: self._update_tray_subtitle(settings)  # noqa: E731
+            tray.add_listener(listener)
+            self.connect("closed", lambda *_a: tray.remove_listener(listener))
+        # A tray that never answers sends nothing, so look again once it has had time to.
+        self.tray_row.connect("notify::active", lambda *_a: GLib.timeout_add(
+            2000, lambda: self._update_tray_subtitle(settings) and False))
+        self._update_tray_subtitle(settings)
+
         # --- Writing
         writing = Adw.PreferencesGroup(title=_("Writing"))
         formats = Gtk.StringList.new([_("Plain Text"), _("HTML")])
@@ -108,3 +133,14 @@ class PreferencesDialog(Adw.PreferencesDialog):
             group.add(frame)
             page.add(group)
             setattr(self, key + "_view", view)
+
+    def _update_tray_subtitle(self, settings):
+        if settings.tray_icon and self._tray is not None and not self._tray.visible:
+            text = _("Nothing to show it in. On GNOME, turn on the AppIndicator extension.")
+        else:
+            text = _("Closing the window keeps Brev running here, and the icon changes when new mail arrives.")
+        self.tray_row.set_subtitle(text)
+
+    def _on_autostart_changed(self, row, _pspec):
+        if not autostart.set_enabled(row.get_active()):
+            row.set_active(autostart.is_enabled())

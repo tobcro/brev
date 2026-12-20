@@ -161,7 +161,7 @@ mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps" "$data/icons/h
 ln -sf "$here/bin/brev" "$HOME/.local/bin/brev"
 sed "s|^Exec=brev|Exec=$here/bin/brev|" "$here/data/se.croby.Brev.desktop" > "$data/applications/se.croby.Brev.desktop"
 cp "$here/data/icons/hicolor/scalable/apps/se.croby.Brev.svg" "$data/icons/hicolor/scalable/apps/"
-cp "$here/data/icons/hicolor/symbolic/apps/se.croby.Brev-symbolic.svg" "$data/icons/hicolor/symbolic/apps/"
+cp "$here/data/icons/hicolor/symbolic/apps/se.croby.Brev-symbolic.svg" "$here/data/icons/hicolor/symbolic/apps/se.croby.Brev-new-symbolic.svg" "$data/icons/hicolor/symbolic/apps/"
 update-desktop-database "$data/applications" 2>/dev/null || true
 gtk4-update-icon-cache -q -t "$data/icons/hicolor" 2>/dev/null || true
 echo "Installed. Brev is now in your app grid."
