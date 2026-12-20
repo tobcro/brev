@@ -19,6 +19,9 @@ imaplib._MAXLINE = 50_000_000
 _SUMMARY_HEADERS = "FROM TO CC REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE"
 _SUMMARY_ITEMS = f"(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({_SUMMARY_HEADERS})])"
 
+# How many commands to send before reading their answers (see _unread_counts).
+_PIPELINE = 32
+
 _UID_RE = re.compile(rb"UID (\d+)")
 _FLAGS_RE = re.compile(rb"FLAGS \(([^)]*)\)")
 _SIZE_RE = re.compile(rb"RFC822\.SIZE (\d+)")
@@ -99,10 +102,21 @@ class ImapBackend:
         self._selected: str | None = None
         self._caps: frozenset[str] = frozenset()
         self.uidvalidity: dict[str, int] = {}
+        # Called (on the worker thread) with "connecting", "folders" or "messages" as work starts.
+        self.on_status = None
+
+    def _report(self, stage: str):
+        if self.on_status is not None:
+            self.on_status(stage)
+
+    @property
+    def connected(self) -> bool:
+        return self._conn is not None
 
     # --- connection ---------------------------------------------------
 
     def _connect(self):
+        self._report("connecting")
         cfg = self.account.imap
         context = ssl.create_default_context()
         if cfg.accept_invalid_certs:
@@ -163,15 +177,22 @@ class ImapBackend:
                 if attempt:
                     raise
 
-    def _select(self, conn, folder: str):
-        if self._selected != folder:
-            self._selected = None
-            typ, data = conn.select(quote(folder))
-            _check(typ, data, f"SELECT {folder}")
-            self._selected = folder
-            _name, values = conn.response("UIDVALIDITY")
-            if values and values[-1] and values[-1].isdigit():
-                self.uidvalidity[folder] = int(values[-1])
+    def _select(self, conn, folder: str, force: bool = False) -> int | None:
+        """Select folder if it is not already. Returns the message count when it (re)selected.
+
+        force: select again even if it is selected, for a fresh message count.
+        """
+        if self._selected == folder and not force:
+            return None
+        self._selected = None
+        typ, data = conn.select(quote(folder))
+        _check(typ, data, f"SELECT {folder}")
+        self._selected = folder
+        _name, values = conn.response("UIDVALIDITY")
+        if values and values[-1] and values[-1].isdigit():
+            self.uidvalidity[folder] = int(values[-1])
+        exists = data[-1] if data else None
+        return int(exists) if isinstance(exists, bytes) and exists.isdigit() else None
 
     def _search(self, conn, *criteria) -> list[int]:
         typ, data = conn.uid("SEARCH", *criteria)
@@ -184,29 +205,46 @@ class ImapBackend:
 
     def _fetch_summaries(self, conn, uids) -> list[MessageSummary]:
         summaries = []
-        parser = BytesHeaderParser()
         for start in range(0, len(uids), 200):
             batch = uids[start:start + 200]
             typ, data = conn.uid("FETCH", _uid_set(batch), _SUMMARY_ITEMS)
             _check(typ, data, "FETCH")
-            for meta, literal in _iter_fetch(data):
-                if literal is None:
-                    continue
-                uid = int(_UID_RE.search(meta).group(1))
-                internal = imaplib.Internaldate2tuple(meta)
-                fallback = time.mktime(internal) if internal else 0.0
-                size = _SIZE_RE.search(meta)
-                summaries.append(summary_from_headers(
-                    uid, _flags(meta), parser.parsebytes(literal), fallback,
-                    int(size.group(1)) if size else 0,
-                ))
+            summaries.extend(self._parse_summaries(data))
         summaries.sort(key=lambda s: s.uid, reverse=True)
         return summaries
+
+    def _fetch_newest(self, conn, exists: int, limit: int) -> list[MessageSummary]:
+        """The newest `limit` messages by position, with no SEARCH of the whole folder first.
+
+        Messages are numbered 1..exists in the order they arrived, the same order as UIDs,
+        so the last positions are the newest UIDs.
+        """
+        first = max(1, exists - limit + 1)
+        typ, data = conn.fetch(f"{first}:{exists}", _SUMMARY_ITEMS)
+        _check(typ, data, "FETCH")
+        summaries = list(self._parse_summaries(data))
+        summaries.sort(key=lambda s: s.uid, reverse=True)
+        return summaries
+
+    def _parse_summaries(self, data):
+        parser = BytesHeaderParser()
+        for meta, literal in _iter_fetch(data):
+            if literal is None:
+                continue
+            uid = int(_UID_RE.search(meta).group(1))
+            internal = imaplib.Internaldate2tuple(meta)
+            fallback = time.mktime(internal) if internal else 0.0
+            size = _SIZE_RE.search(meta)
+            yield summary_from_headers(
+                uid, _flags(meta), parser.parsebytes(literal), fallback,
+                int(size.group(1)) if size else 0,
+            )
 
     # --- folders ------------------------------------------------------
 
     def list_folders(self, with_counts: bool = True) -> list[Folder]:
         def op(conn):
+            self._report("folders")
             data = None
             if "SPECIAL-USE" in self._caps:
                 try:
@@ -229,15 +267,30 @@ class ImapBackend:
         return self._run(op)
 
     def _unread_counts(self, conn, names) -> dict[str, int]:
+        """STATUS for every folder, pipelined: all commands go out before the first answer
+        is read, so the whole set costs about one round trip instead of one per folder."""
         counts = {}
-        for name in names:
-            typ, data = conn.status(quote(name), "(UNSEEN)")
-            if typ != "OK":
-                continue
-            line = b" ".join(x if isinstance(x, bytes) else b" ".join(x) for x in data if x)
-            match = _UNSEEN_RE.search(line)
-            if match:
-                counts[name] = int(match.group(1))
+        names = list(names)
+        for start in range(0, len(names), _PIPELINE):
+            chunk = names[start:start + _PIPELINE]
+            tags = [conn._command("STATUS", quote(name), "(UNSEEN)") for name in chunk]
+            # The server answers in order, and reading stops at each tagged reply, so the
+            # untagged STATUS lines collected before tag n completes belong to command n.
+            for name, tag in zip(chunk, tags):
+                try:
+                    typ, data = conn._command_complete("STATUS", tag)
+                except imaplib.IMAP4.abort:
+                    raise
+                except imaplib.IMAP4.error:
+                    conn.untagged_responses.pop("STATUS", None)
+                    continue
+                typ, data = conn._untagged_response(typ, data, "STATUS")
+                if typ != "OK":
+                    continue
+                line = b" ".join(x if isinstance(x, bytes) else b" ".join(x) for x in data if x)
+                match = _UNSEEN_RE.search(line)
+                if match:
+                    counts[name] = int(match.group(1))
         return counts
 
     def unread_counts(self, names) -> dict[str, int]:
@@ -251,6 +304,16 @@ class ImapBackend:
         unseen = ["UNSEEN"] if unread_only else []
 
         def op(conn):
+            self._report("messages")
+            if older_than is None and not unread_only:
+                # The newest page needs no list of every UID: select again for a fresh
+                # count and fetch the last positions. Costs the same as one SEARCH ALL
+                # on a small folder and far less on a big one.
+                exists = self._select(conn, folder, force=True)
+                if exists is not None:
+                    if exists == 0:
+                        return [], False
+                    return self._fetch_newest(conn, exists, limit), exists > limit
             self._select(conn, folder)
             if older_than is not None:
                 if older_than <= 1:

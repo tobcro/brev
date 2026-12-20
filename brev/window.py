@@ -32,12 +32,21 @@ def _status_page(icon, title, description=""):
     return Adw.StatusPage(icon_name=icon, title=title, description=description)
 
 
-def _spinner_page(label):
+def _spinner_page(label, label_widget=None):
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
                   halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
     box.append(Adw.Spinner(width_request=48, height_request=48))
-    box.append(Gtk.Label(label=label, css_classes=["dim-label"]))
+    box.append(label_widget or Gtk.Label(label=label, css_classes=["dim-label"]))
     return box
+
+
+def _stage_text(stage):
+    """What the list's spinner says while the server works on it."""
+    return {
+        "connecting": _("Connecting to mail server…"),
+        "folders": _("Loading folders…"),
+        "searching": _("Searching…"),
+    }.get(stage, _("Loading messages…"))
 
 
 
@@ -195,7 +204,8 @@ class BrevWindow(Adw.ApplicationWindow):
 
         self.list_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
         self.list_stack.add_named(_status_page("mail-inbox-symbolic", ""), "none")
-        self.list_stack.add_named(_spinner_page(_("Loading messages…")), "loading")
+        self.list_loading_label = Gtk.Label(label=_stage_text("messages"), css_classes=["dim-label"])
+        self.list_stack.add_named(_spinner_page(None, self.list_loading_label), "loading")
         self.list_stack.add_named(list_scroller, "list")
         self.list_empty = _status_page("mail-inbox-symbolic", _("No Messages"))
         self.list_empty.add_css_class("compact")
@@ -432,7 +442,9 @@ class BrevWindow(Adw.ApplicationWindow):
         if [a.signature for a in accounts] == [s.account.signature for s in self.services]:
             return
         cache = self.get_application().cache
-        self._set_services([MailService(a, CachingBackend(a, ImapBackend(a), cache)) for a in accounts])
+        # Two connections per account: one for what the user waits on, one for background work.
+        self._set_services([MailService(a, CachingBackend(a, ImapBackend(a), cache),
+                                        CachingBackend(a, ImapBackend(a), cache)) for a in accounts])
 
     def _set_services(self, services):
         for service in self.services:
@@ -450,6 +462,7 @@ class BrevWindow(Adw.ApplicationWindow):
         self._sync_online_state()
         self.refresh_contacts()
         for service in services:
+            service.on_status = lambda stage, s=service: self._on_service_status(s, stage)
             self._load_folders(service)
         self._flush_all()
         self._update_actions()
@@ -468,11 +481,14 @@ class BrevWindow(Adw.ApplicationWindow):
             self._on_folders(service, folders)
             self._check_new_mail()  # records where this Inbox starts, for counting new mail later
             ok, bad = self._track(lambda counts: self._apply_counts(service, counts))
-            service.call("unread_counts", [f.name for f in folders if f.counts_unread], done=ok, error=bad)
+            service.call("unread_counts", [f.name for f in folders if f.counts_unread], done=ok, error=bad,
+                         background=True)
 
         def error(err):
             if not service.folders:
                 self._end_welcome()  # no folders, so no folder will finish loading
+                if self.current_folder is None and self.list_stack.get_visible_child_name() == "loading":
+                    self.list_stack.set_visible_child_name("none")
             if service in self.services and not isinstance(err, OfflineError):
                 self.toast(_("{account}: {error}").format(account=service.account.title, error=describe_error(err)))
 
@@ -480,6 +496,9 @@ class BrevWindow(Adw.ApplicationWindow):
             if not service.folders:
                 self._end_welcome()
             return
+        if not service.folders and self.current_folder is None and service is self.services[0]:
+            # Nothing to show yet (first start): say what is happening instead of an empty list.
+            self._show_list_loading(service, "folders")
         ok, bad = self._track(done, error)
         service.call("list_folders", False, done=ok, error=bad)
 
@@ -551,7 +570,7 @@ class BrevWindow(Adw.ApplicationWindow):
             since = self._inbox_seen.get(service.account.id)
             ok, bad = self._track(lambda result, s=service: checked(s, result), lambda _e: finished_one(),
                                   quiet=True)
-            service.call("new_arrivals", inbox.name, since, done=ok, error=bad)
+            service.call("new_arrivals", inbox.name, since, done=ok, error=bad, background=True)
 
     def _folder_header(self, row, before):
         if before is not None and before.service is row.service:
@@ -645,7 +664,10 @@ class BrevWindow(Adw.ApplicationWindow):
         for summary in cached:
             self._add_summary(summary)
         self._has_more = more
-        self.list_stack.set_visible_child_name("list" if cached else "loading")
+        if cached:
+            self.list_stack.set_visible_child_name("list")
+        else:
+            self._show_list_loading(service, "messages")
         self._update_actions()
         if not service.online:
             self._end_welcome()  # nothing to search for while offline
@@ -683,6 +705,24 @@ class BrevWindow(Adw.ApplicationWindow):
             ok, _bad = self._track(lambda _n: None)
             self.current_service.prefetch(self.current_folder.name, recent, done=ok)
             # prefetch never raises; its errors are logged and it simply stops
+
+    def _show_list_loading(self, service, stage):
+        """Show the list's spinner, saying stage, or that it is connecting if it is not yet."""
+        self.list_loading_label.set_label(_stage_text(stage if service.connected else "connecting"))
+        self.list_stack.set_visible_child_name("loading")
+
+    def _on_service_status(self, service, stage):
+        """The server has started on something: keep the list's spinner text in step."""
+        if self.list_stack.get_visible_child_name() != "loading":
+            return
+        showing = self.current_service if self.current_folder is not None else (self.services or [None])[0]
+        if service is not showing:
+            return
+        if stage == "messages" and self._searching:
+            stage = "searching"
+        if stage == "folders" and self.current_folder is not None:
+            return  # folders refreshing on the side; the list is waiting for its messages
+        self.list_loading_label.set_label(_stage_text(stage))
 
     def _show_offline_list(self):
         self.list_error.set_icon_name("network-offline-symbolic")
@@ -1205,7 +1245,7 @@ class BrevWindow(Adw.ApplicationWindow):
                 continue
             ok, bad = self._track(lambda counts, s=service: self._apply_counts(s, counts))
             service.call("unread_counts", [f.name for f in service.folders if f.counts_unread],
-                         done=ok, error=bad)
+                         done=ok, error=bad, background=True)
         self._sync_folder(user=user)
         self._check_new_mail()
 
@@ -1299,7 +1339,7 @@ class BrevWindow(Adw.ApplicationWindow):
         self._show_message(None)
         self.list_empty.set_icon_name("system-search-symbolic")
         self.list_empty.set_title(_("No Results"))
-        self.list_stack.set_visible_child_name("loading")
+        self._show_list_loading(self.current_service, "searching")
         unread_only = self.unread_only
         ok, bad = self._track(self._guard(token, lambda summaries: self._on_messages_loaded(
             ([s for s in summaries if s.unread or not unread_only], False))),
