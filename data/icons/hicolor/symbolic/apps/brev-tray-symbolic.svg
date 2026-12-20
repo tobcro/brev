@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Brev in the top bar: a plain envelope, wider than tall like the other icons there -->
+  <mask id="flap">
+    <rect width="16" height="16" fill="#fff"/>
+    <path d="M2.3 4.9 L8 8.7 L13.7 4.9" fill="none" stroke="#000" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+  </mask>
+  <rect fill="#2e3436" mask="url(#flap)" x="1" y="3" width="14" height="10" rx="2"/>
+</svg>

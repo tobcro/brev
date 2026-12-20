@@ -18,8 +18,13 @@ from . import APP_ID
 
 log = logging.getLogger(__name__)
 
-ICON = APP_ID + "-symbolic"
-ICON_NEW = APP_ID + "-new-symbolic"
+# Their own icons rather than the app's: wider than tall, like the other icons in the top bar.
+ICON = "brev-tray-symbolic"
+ICON_NEW = "brev-tray-new-symbolic"
+
+# Menu ids of the "New mail has arrived" line and the separator under it.
+_STATUS_ID = 1001
+_STATUS_LINE_ID = 1002
 
 _WATCHER = "org.kde.StatusNotifierWatcher"
 _ITEM_PATH = "/StatusNotifierItem"
@@ -105,7 +110,8 @@ _MENU_XML = """
 
 
 def _icon_theme_path() -> str:
-    """Brev's own icons, for hosts that look them up before `install.sh` has copied them."""
+    """Brev's own icons. A host given this path looks the icon up there and nowhere else
+    (GNOME's AppIndicator extension does), so it must be a theme: data/icons/hicolor/index.theme."""
     here = os.path.dirname(os.path.abspath(__file__))
     path = os.path.join(os.path.dirname(here), "data", "icons")
     return path if os.path.isdir(path) else ""
@@ -123,6 +129,7 @@ class Tray:
         self._menu = menu
         self._listeners = []
         self._new_mail = False
+        self._revision = 1
         self.visible = False
         self._bus = None
         self._name_id = 0
@@ -199,9 +206,13 @@ class Tray:
         if new == self._new_mail:
             return
         self._new_mail = new
+        self._revision += 1
         if self._watch_id:
             for signal in ("NewIcon", "NewToolTip"):
                 self._bus.emit_signal(None, _ITEM_PATH, "org.kde.StatusNotifierItem", signal, None)
+            # Not every host shows tooltips (GNOME's AppIndicator extension does not), so the menu says it too.
+            self._bus.emit_signal(None, _MENU_PATH, "com.canonical.dbusmenu", "LayoutUpdated",
+                                  GLib.Variant("(ui)", (self._revision, 0)))
 
     # --- org.kde.StatusNotifierItem ---------------------------------------
 
@@ -229,16 +240,23 @@ class Tray:
 
     # --- com.canonical.dbusmenu -------------------------------------------
 
-    def _item_props(self, index):
-        entry = self._menu[index - 1]
+    def _ids(self):
+        """The menu's items, top to bottom: the new-mail line (while there is new mail), then the menu."""
+        status = [_STATUS_ID, _STATUS_LINE_ID] if self._new_mail else []
+        return status + list(range(1, len(self._menu) + 1))
+
+    def _item_props(self, item_id):
+        if item_id == _STATUS_ID:
+            return {"label": GLib.Variant("s", _("New mail has arrived")), "enabled": GLib.Variant("b", False),
+                    "visible": GLib.Variant("b", True)}
+        entry = None if item_id == _STATUS_LINE_ID else self._menu[item_id - 1]
         if entry is None:
             return {"type": GLib.Variant("s", "separator")}
         return {"label": GLib.Variant("s", entry[0]), "enabled": GLib.Variant("b", True),
                 "visible": GLib.Variant("b", True)}
 
     def _layout(self):
-        children = [GLib.Variant("(ia{sv}av)", (i, self._item_props(i), []))
-                    for i in range(1, len(self._menu) + 1)]
+        children = [GLib.Variant("(ia{sv}av)", (i, self._item_props(i), [])) for i in self._ids()]
         return (0, {"children-display": GLib.Variant("s", "submenu")}, children)
 
     def _menu_get(self, _bus, _sender, _path, _iface, name):
@@ -250,9 +268,9 @@ class Tray:
         }.get(name)
 
     def _menu_call(self, _bus, _sender, _path, _iface, method, params, invocation):
-        ids = range(1, len(self._menu) + 1)
+        ids = self._ids()
         if method == "GetLayout":
-            invocation.return_value(GLib.Variant("(u(ia{sv}av))", (1, self._layout())))
+            invocation.return_value(GLib.Variant("(u(ia{sv}av))", (self._revision, self._layout())))
         elif method == "GetGroupProperties":
             wanted = [i for i in (params.unpack()[0] or ids) if i in ids]
             invocation.return_value(GLib.Variant("(a(ia{sv}))", ([(i, self._item_props(i)) for i in wanted],)))
