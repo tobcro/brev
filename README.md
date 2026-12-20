@@ -54,6 +54,7 @@ It is deliberately **lean**:
 | Adding someone who just wrote to you | ✔ Click their name in the email, *Add to Contacts*. Done |
 | Mail on the train | ✔ The last 7 days (or as many as you like) are kept for offline reading; replies wait in the Outbox |
 | Knowing when something arrives | ✔ A quiet GNOME notification; the folder refreshes every 15 seconds, less often, or only when you ask |
+| Keeping an eye on things | ✔ An envelope in the top bar that gets a dot when new mail arrives, and Brev starting hidden when you log in |
 | Tidying up | ✔ Drag an email onto a folder, or right-click it to move, archive, trash or mark it unread |
 | Only the stuff you haven't read | ✔ One button, and the list shows unread mail only |
 | Fitting in | ✔ libadwaita, dark mode, your icon theme, and a layout that works down to phone size |
@@ -80,6 +81,25 @@ overwritten.
 
 ![The contacts list](docs/contacts.png)
 
+### In the background
+
+Turn on *Icon in the Top Bar* in Preferences and Brev gets a small envelope up
+there. A dot appears on it when new mail arrives and goes away once you have
+looked. Click it to show or hide Brev; right-click for *Check for New Mail*,
+*New Message* and *Quit*. While the icon is on, closing the window only hides
+Brev, so it keeps checking for mail.
+
+Add *Start at Login* and Brev starts hidden when you log in, there to tell you
+when something arrives. Without the icon, it starts minimized instead.
+
+> [!NOTE]
+> GNOME needs the **AppIndicator** extension to show icons in the top bar.
+> Ubuntu ships it; elsewhere it's *AppIndicator and KStatusNotifierItem Support*
+> on [extensions.gnome.org](https://extensions.gnome.org/extension/615/appindicator-support/).
+> KDE, Cinnamon, Budgie and most other desktops show the icon by themselves.
+> Without anywhere to show it, Preferences says so and closing the window quits
+> as usual.
+
 ### Preferences
 
 All of them.
@@ -96,6 +116,7 @@ All of them.
 - Mail is cached on your own computer (`~/.cache/brev`) and trimmed whenever
   Brev quits, to the last 7 days or however many you set.
 - New-mail notifications say how many emails arrived. That's all they say.
+  The top-bar icon says even less: a dot, and nothing about who or what.
 
 ## Install
 
@@ -144,16 +165,20 @@ that never touches the network.
 | `brev/accounts.py` | Reads mail accounts and credentials from GNOME Online Accounts |
 | `brev/imap.py`, `brev/smtp.py` | IMAP and SMTP (XOAUTH2 or password) |
 | `brev/cache.py`, `brev/offline.py` | The SQLite cache, offline mode, the Outbox and the 7-day trim |
-| `brev/service.py` | One worker thread per account; results come back on the GTK main loop |
+| `brev/service.py` | Two connections and worker threads per account (one for what you wait on, one for background work); results come back on the GTK main loop |
 | `brev/message.py` | MIME parsing, HTML to text and back |
 | `brev/html_view.py`, `brev/html_editor.py` | Sandboxed WebKit for reading and writing HTML |
 | `brev/contacts.py` | CardDAV contacts: reading, careful vCard editing, conflict checks |
 | `brev/window.py`, `widgets.py`, `compose.py`, … | The libadwaita UI |
+| `brev/tray.py` | The top-bar icon and its menu (StatusNotifierItem and dbusmenu, straight over D-Bus) |
+| `brev/autostart.py` | *Start at Login*: the entry in `~/.config/autostart` that runs `brev --background` |
 | `brev/demo.py` | The pretend inbox behind `--demo` |
 
 - `BREV_DEBUG=1` for verbose logging.
 - `BREV_DEMO_OFFLINE=1 ./bin/brev --demo` starts the demo with its "server" down.
-- Settings live in `~/.config/brev/settings.ini`, the cache in `~/.cache/brev/`.
+- Settings live in `~/.config/brev/settings.ini`, the cache in `~/.cache/brev/`, and
+  *Start at Login* in `~/.config/autostart/se.croby.Brev.desktop`.
+- `./bin/brev --background` starts Brev the way logging in does: hidden in the top bar.
 
 ## Not done yet
 
