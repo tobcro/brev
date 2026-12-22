@@ -5,6 +5,8 @@ from __future__ import annotations
 import html
 import json
 import re
+from email import errors as email_errors
+from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import formatdate, getaddresses, make_msgid
 from gettext import gettext as _
@@ -23,13 +25,24 @@ from .util import describe_error  # noqa: E402
 
 def _parse_recipients(text: str):
     """Return (addresses, invalid entries)."""
-    pairs = getaddresses([text.replace(";", ",")])
-    good, bad = [], []
+    text = text.replace(";", ",")
+    pairs = getaddresses([text])
+    if pairs == [("", "")] and text.strip():
+        # Since Python 3.13 one malformed entry, such as `you@example.com <you@example.com>`,
+        # makes the strict parser give up on the whole list. Read it leniently instead, so
+        # every entry is kept or reported on its own.
+        try:
+            pairs = getaddresses([text], strict=False)
+        except TypeError:  # Python before 3.13 has no strict flag, and is lenient anyway
+            pass
+    good, bad, seen = [], [], set()
     for name, addr in pairs:
         if not addr and not name:
             continue
         if "@" in addr and " " not in addr and not addr.startswith("@") and not addr.endswith("@"):
-            good.append((name, addr))
+            if addr.casefold() not in seen:  # once is enough, however often it was typed
+                seen.add(addr.casefold())
+                good.append((name, addr))
         else:
             bad.append(addr or name)
     return good, bad
@@ -38,8 +51,22 @@ def _parse_recipients(text: str):
 _WEB_IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 
 
-def _format_pairs(pairs):
-    return ", ".join(f"{name} <{addr}>" if name else addr for name, addr in pairs)
+def _address(name: str, addr: str) -> Address:
+    """A structured address, so the header is written correctly: names with @, commas or
+    quotes get quoted, non-ASCII names get encoded. A name that only repeats the address
+    is left out (Online Accounts often gives the address as the name).
+
+    Pasting `name <addr>` together by hand wrote `you@gmail.com <you@gmail.com>`, which is
+    not a valid header, and Gmail started bouncing that mail as failing DKIM (550 5.7.30).
+    """
+    name = (name or "").strip()
+    if name.strip('"').casefold() == addr.casefold():
+        name = ""
+    try:
+        return Address(display_name=name, addr_spec=addr)
+    except (ValueError, IndexError, email_errors.HeaderParseError):
+        local, _at, domain = addr.rpartition("@")
+        return Address(display_name=name, username=local, domain=domain)
 
 
 class ComposeDialog(Adw.Dialog):
@@ -421,12 +448,12 @@ class ComposeDialog(Adw.Dialog):
         domain = account.email.rpartition("@")[2] or None
 
         message = EmailMessage()
-        message["From"] = f"{account.display_name} <{account.email}>" if account.display_name else account.email
-        message["To"] = _format_pairs(to) if to else "undisclosed-recipients:;"
+        message["From"] = _address(account.display_name, account.email)
+        message["To"] = [_address(*pair) for pair in to] if to else "undisclosed-recipients:;"
         if cc:
-            message["Cc"] = _format_pairs(cc)
+            message["Cc"] = [_address(*pair) for pair in cc]
         if bcc:
-            message["Bcc"] = _format_pairs(bcc)
+            message["Bcc"] = [_address(*pair) for pair in bcc]
         message["Subject"] = self.subject_row.get_text()
         message["Date"] = formatdate(localtime=True)
         message["Message-ID"] = make_msgid(domain=domain)
