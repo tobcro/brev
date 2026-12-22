@@ -82,12 +82,15 @@ class HtmlView(Gtk.Box):
         if family:
             settings.set_sans_serif_font_family(family)
         self._serial = 0
+        self._document = None  # (serial, document) of the message being shown, to load it again
         self.web = WebKit.WebView(network_session=WebKit.NetworkSession.new_ephemeral(),
                                   settings=settings, hexpand=True, vexpand=True)
         self.web.connect("load-changed", self._on_load_changed)
         self.web.set_background_color(Gdk.RGBA(red=1, green=1, blue=1, alpha=1))
         self.web.connect("decide-policy", self._on_decide_policy)
         self.web.connect("context-menu", self._on_context_menu)
+        self.web.connect("web-process-terminated", self._on_web_process_terminated)
+        self.web.connect("load-failed", self._on_load_failed)
         self.append(self.web)
 
     def show_html(self, html_source: str, inline: dict, allow_remote: bool):
@@ -98,16 +101,69 @@ class HtmlView(Gtk.Box):
         self._inline = inline
         HtmlView._active = self
         self.web.set_opacity(0)
-        GLib.timeout_add(_REVEAL_FALLBACK_MS, lambda: self._reveal(serial) and False)
-        self.web.load_html(build_document(html_source, allow_remote, serial), "about:blank")
+        self._document = (serial, build_document(html_source, allow_remote, serial))
+        log.debug("HTML load %d: %d characters", serial, len(html_source))
+        self._load(serial, retry=True)
+
+    def _load(self, serial, retry):
+        GLib.timeout_add(_REVEAL_FALLBACK_MS, lambda: self._fallback(serial, retry) and False)
+        self.web.load_html(self._document[1], "about:blank")
 
     def clear(self):
         self._serial += 1
         self._inline = {}
+        self._document = None
         self.web.set_opacity(0)
         self.web.load_html("", "about:blank")
 
+    def _fallback(self, serial, retry):
+        """The new message has not shown itself in time. Uncover the view only if WebKit
+        really holds it: otherwise the previous message would show under the new headers."""
+        if serial != self._serial:
+            return False
+        self.web.evaluate_javascript(_SERIAL_JS, -1, _WORLD, None, None,
+                                     lambda web, result: self._on_fallback_serial(web, result, serial, retry))
+        return False
+
+    def _on_fallback_serial(self, web, result, serial, retry):
+        if serial != self._serial:
+            return
+        try:
+            holding = int(web.evaluate_javascript_finish(result).to_double())
+        except GLib.Error as err:
+            holding = None
+            log.debug("HTML load %d: could not ask WebKit which page it holds: %s", serial, err.message)
+        if holding == serial:
+            log.debug("HTML load %d: slow to paint; showing it", serial)
+            self._reveal(serial)
+        elif retry and self._document and self._document[0] == serial:
+            log.warning("HTML load %d did not arrive (WebKit holds %s); loading it again", serial, holding)
+            self._load(serial, retry=False)
+        else:
+            # Better an empty card than the wrong message.
+            log.warning("HTML load %d did not arrive (WebKit holds %s); showing nothing", serial, holding)
+            self.clear()
+            self.web.set_opacity(1)
+
+    def _on_load_failed(self, _web, _event, uri, error):
+        log.warning("HTML load %d failed (%s): %s", self._serial, uri, error.message)
+        return False
+
+    def _on_web_process_terminated(self, _web, reason):
+        """WebKit's renderer died (a crash, or memory). It shows its last frame, whatever that
+        was, until it is given something new: load the current message again."""
+        log.warning("WebKit's web process ended (%s); loading the message again", reason.value_nick)
+        if self._document is not None:
+            self._serial += 1
+            serial = self._serial
+            self._document = (serial, self._document[1].replace(
+                f'<meta name="brev-load" content="{self._document[0]}">',
+                f'<meta name="brev-load" content="{serial}">', 1))
+            self.web.set_opacity(0)
+            self._load(serial, retry=True)
+
     def _on_load_changed(self, web, event):
+        log.debug("HTML load %d: %s", self._serial, event.value_nick)
         if event == WebKit.LoadEvent.FINISHED:
             web.evaluate_javascript(_SERIAL_JS, -1, _WORLD, None, None, self._on_serial)
 
